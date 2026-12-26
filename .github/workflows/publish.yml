@@ -1,0 +1,88 @@
+# Takes a finished Expo build, checks that it really is this app in this version, and makes a release of it.
+# It uses this repository's own short-lived key, so there are no secrets to keep here.
+name: Publish a version
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, for example 1.1.0"
+        required: true
+        type: string
+      build_url:
+        description: "Link to the .apk on Expo (https://expo.dev/artifacts/eas/...)"
+        required: true
+        type: string
+      title:
+        description: "What this version is about, in a few words"
+        required: false
+        type: string
+      notes:
+        description: "What's new (Markdown)"
+        required: false
+        type: string
+      test:
+        description: "Mark as a test release"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+      BUILD_URL: ${{ inputs.build_url }}
+      TITLE: ${{ inputs.title }}
+      NOTES: ${{ inputs.notes }}
+      TEST: ${{ inputs.test }}
+      PACKAGE: com.pragmatix.os
+    steps:
+      - name: Check what was entered
+        run: |
+          [[ "$VERSION" =~ ^[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,4}$ ]] || { echo "::error::Enter the version as 1.2.3"; exit 1; }
+          [[ "$BUILD_URL" =~ ^https://expo\.dev/artifacts/eas/[A-Za-z0-9._-]+\.apk$ ]] || { echo "::error::The link must be an .apk build on expo.dev"; exit 1; }
+          if gh release view "v$VERSION" >/dev/null 2>&1; then echo "::error::Version $VERSION was already released. Raise the version and build again."; exit 1; fi
+
+      - name: Download the app
+        run: |
+          APK="pragmatix-os-$VERSION.apk"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-filesize 300000000 "$BUILD_URL" -o "$APK"
+          sha256sum "$APK" | tee "$APK.sha256"
+          ls -lh "$APK"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Check that it is this app
+        run: |
+          TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)
+          INFO=$("$TOOLS/aapt2" dump badging "$APK")
+          NAME=$(sed -n "s/^package: name='\([^']*\)'.*/\1/p" <<< "$INFO")
+          FOUND=$(sed -n "s/^package:.* versionName='\([^']*\)'.*/\1/p" <<< "$INFO")
+          echo "Found $NAME $FOUND"
+          [ "$NAME" = "$PACKAGE" ] || { echo "::error::This file is $NAME, not $PACKAGE"; exit 1; }
+          [ "$FOUND" = "$VERSION" ] || { echo "::error::The file is version $FOUND, not $VERSION"; exit 1; }
+          "$TOOLS/apksigner" verify --print-certs "$APK" | tee certs.txt
+          SIGNER=$(sed -n 's/.*certificate SHA-256 digest: //p' certs.txt | head -1)
+          [ -n "$SIGNER" ] || { echo "::error::The file is not signed"; exit 1; }
+          # A phone only updates an app when both versions carry the same signature.
+          if [ -f signer.txt ] || gh api "repos/$GH_REPO/contents/signer.txt" -H "Accept: application/vnd.github.raw" > signer.txt 2>/dev/null; then
+            [ "$(tr -d '[:space:]' < signer.txt)" = "$SIGNER" ] || { echo "::error::Signed with another key, so phones would refuse this update"; exit 1; }
+          else
+            echo "::notice::signer.txt is missing, so the signature was not compared"
+          fi
+
+      - name: Make the release
+        run: |
+          if [ -n "$NOTES" ]; then printf '%s\n' "$NOTES" > notes.md; else echo "Improvements and fixes." > notes.md; fi
+          FLAGS=(); [ "$TEST" = "true" ] && FLAGS+=(--prerelease)
+          gh release create "v$VERSION" "$APK" "$APK.sha256" --title "${TITLE:-Version $VERSION}" --notes-file notes.md --target main "${FLAGS[@]}"
