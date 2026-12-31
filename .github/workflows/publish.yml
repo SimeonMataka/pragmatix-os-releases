@@ -85,4 +85,4 @@ jobs:
         run: |
           if [ -n "$NOTES" ]; then printf '%s\n' "$NOTES" > notes.md; else echo "Improvements and fixes." > notes.md; fi
           FLAGS=(); [ "$TEST" = "true" ] && FLAGS+=(--prerelease)
-          gh release create "v$VERSION" "$APK" "$APK.sha256" --title "${TITLE:-Version $VERSION}" --notes-file notes.md --target main "${FLAGS[@]}"
+          gh release create "v$VERSION" "$APK" "$APK.sha256" --title "Android app $VERSION${TITLE:+: $TITLE}" --notes-file notes.md --target main "${FLAGS[@]}"
